@@ -85,4 +85,4 @@ func GenerateCustomerUsername(repo *Repository, firstName string) (string, error
 		}
 	}
 	return fmt.Sprintf("%s%d", clean, time.Now().Unix()%100000), nil
-}
+}

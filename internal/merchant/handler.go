@@ -3,7 +3,6 @@ package merchant
 import (
 	"encoding/json"
 	"errors"
-	"html/template"
 	"io"
 	"log"
 	"net/http"
@@ -17,23 +16,12 @@ import (
 // Handler holds the HTTP handlers and dependencies for the merchant package.
 type Handler struct {
 	svc   *Service
-	tpl   *template.Template
 	cache *cache.RedisCache
 }
 
 // NewHandler creates a new instance of Handler with the provided service, template, and cache dependencies.
-func NewHandler(svc *Service, tpl *template.Template, cache *cache.RedisCache) *Handler {
-	return &Handler{svc: svc, tpl: tpl, cache: cache}
-}
-
-
-// Account page
-
-// Renders the merchant_account.html template for the merchant account page.
-// It retrieves the username from the request path and passes it to the template for rendering.
-func (h *Handler) MerchantAccountView(w http.ResponseWriter, r *http.Request) {
-	log.Println("MerchantAccountView running...")
-	h.renderTemplate(w, "merchant_account.html", MerchantPageData{Page: "account", Username: r.PathValue("username")})
+func NewHandler(svc *Service, cache *cache.RedisCache) *Handler {
+	return &Handler{svc: svc, cache: cache}
 }
 
 // Handles the GET request to fetch merchant account data
@@ -149,12 +137,6 @@ func (h *Handler) UploadDocument(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// MerchantDashboardView renders the merchant_dashboard.html template for the merchant.
-func (h *Handler) MerchantDashboardView(w http.ResponseWriter, r *http.Request) {
-	log.Println("MerchantDashboardView running...")
-	h.renderTemplate(w, "merchant_dashboard.html", MerchantPageData{Page: "dashboard", Username: r.PathValue("username")})
-}
-
 // MerchantDashboardData retrieves and returns the dashboard summary metrics as a JSON response.
 func (h *Handler) MerchantDashboardData(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
@@ -268,7 +250,7 @@ func (h *Handler) RequestTerminalHandler(w http.ResponseWriter, r *http.Request)
 	}
 
 	var payload struct {
-		TerminalSN string `json:"terminal_sn"`
+		TerminalSN string `json:"terminal_sn,omitempty"`
 		Notes      string `json:"notes"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
@@ -276,7 +258,7 @@ func (h *Handler) RequestTerminalHandler(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	_, err := h.svc.RequestTerminal(ctx, username, payload.TerminalSN, payload.Notes)
+	_, err := h.svc.RequestTerminal(ctx, username, payload.Notes)
 	if err != nil {
 		if errors.Is(err, ErrMerchantNotFound) {
 			jsonwrite.WriteJSON(w, http.StatusBadRequest, jsonwrite.APIResponse{Success: false, Message: "Merchant not found"})
@@ -291,15 +273,6 @@ func (h *Handler) RequestTerminalHandler(w http.ResponseWriter, r *http.Request)
 		Success: true, Message: "Terminal request submitted",
 		Data: structs.Terminal{TerminalSN: payload.TerminalSN,},
 	})
-}
-
-// MerchantTransactionsView renders the merchant_transactions.html template.
-func (h *Handler) MerchantTransactionsView(w http.ResponseWriter, r *http.Request) {
-	data := MerchantPageData{Page: "transactions", Username: r.PathValue("username")}
-	if err := h.tpl.ExecuteTemplate(w, "merchant_transactions.html", data); err != nil {
-		log.Println("Error executing template:", err)
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-	}
 }
 
 // TransactionHandler fetches a filtered list of the merchant's transactions and returns it as JSON.
@@ -364,18 +337,6 @@ func (h *Handler) XenditDisbursementWebhook(w http.ResponseWriter, r *http.Reque
 }
 
 // Response helper
-
-// renderTemplate is a helper function to render HTML templates and handle errors gracefully.
-// It takes the ResponseWriter, template name, and data to be passed to the template.
-// If an error occurs during template execution, it logs the error and sends a 500 Internal Server Error response.
-func (h *Handler) renderTemplate(w http.ResponseWriter, name string, data any) {
-	if err := h.tpl.ExecuteTemplate(w, name, data); err != nil {
-		log.Printf("renderTemplate %s: %v", name, err)
-		jsonwrite.WriteJSON(w, http.StatusInternalServerError, jsonwrite.APIResponse{
-			Success: false, Message: "Internal Server Error",
-		})
-	}
-}
 
 // writeErr is a helper function to send JSON error responses in a consistent format.
 // Returns a JSON response with the specified HTTP status code and error message.

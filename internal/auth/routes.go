@@ -5,13 +5,6 @@ import "net/http"
 // RegisterRoutes wires all authentication endpoints onto the given mux.
 // Uses Go 1.22+ method-prefixed routing to match your existing style.
 func RegisterRoutes(mux *http.ServeMux, h *Handler) {
-	// Views
-	mux.HandleFunc("GET /login", h.LoginView)
-	mux.HandleFunc("GET /signup", h.SignupView)
-	mux.HandleFunc("GET /admin/signup", h.AdminSignupView)
-	mux.HandleFunc("GET /merchant/signup", h.MerchantSignupView)
-	mux.HandleFunc("GET /forgot-password", h.ForgotPasswordView)
-
 	// Auth actions
 	mux.HandleFunc("POST /v1/loginauth", RateLimitMiddleware(h.LoginAuthHandler))
 	mux.HandleFunc("GET /logout", h.LogoutHandler)

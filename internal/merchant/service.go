@@ -489,13 +489,13 @@ func (s *Service) Withdraw(ctx context.Context, username string, amount decimal.
 }
 
 // RequestTerminal creates a new terminal allocation request for the merchant.
-func (s *Service) RequestTerminal(ctx context.Context, username, terminalSN, notes string) (string, error) {
+func (s *Service) RequestTerminal(ctx context.Context, username, notes string) (string, error) {
 	merchantID, err := s.repo.GetMerchantIDByUsername(ctx, username)
 	if err != nil {
 		return "", err
 	}
 	requestID := fmt.Sprintf("TRQ-%d", time.Now().UnixNano()/1_000_000)
-	if err := s.repo.InsertTerminalRequest(ctx, requestID, merchantID, terminalSN, notes); err != nil {
+	if err := s.repo.InsertTerminalRequest(ctx, requestID, merchantID, notes); err != nil {
 		return "", err
 	}
 	return requestID, nil

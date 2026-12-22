@@ -3,7 +3,6 @@ package auth
 import (
 	"encoding/json"
 	"errors"
-	"html/template"
 	"log"
 	"net/http"
 
@@ -74,19 +73,11 @@ type ForgotPasswordRequest struct {
 // Handler holds HTTP handlers for the auth package.
 type Handler struct {
 	svc *Service
-	tpl *template.Template
 }
 
 // NewHandler creates a new instance of Handler with the provided dependencies.
-func NewHandler(svc *Service, tpl *template.Template) *Handler {
-	return &Handler{svc: svc, tpl: tpl}
-}
-
-// Login
-
-// LoginView renders the login HTML template.
-func (h *Handler) LoginView(w http.ResponseWriter, r *http.Request) {
-	h.tpl.ExecuteTemplate(w, "login.html", nil)
+func NewHandler(svc *Service) *Handler {
+	return &Handler{svc: svc}
 }
 
 // LoginAuthHandler processes user authentication and issues JWT cookies.
@@ -123,12 +114,13 @@ func (h *Handler) LoginAuthHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// Logout
-
 // LogoutHandler clears the authentication cookies and redirects the user.
 func (h *Handler) LogoutHandler(w http.ResponseWriter, r *http.Request) {
 	clearAuthCookies(w)
-	http.Redirect(w, r, "/login", http.StatusSeeOther)
+	jsonwrite.WriteJSON(w, http.StatusOK, jsonwrite.APIResponse{
+		Success: true,
+		Message: "Logged out successfully",
+	})
 }
 
 // Refresh token
@@ -160,13 +152,6 @@ func (h *Handler) RefreshTokenHandler(w http.ResponseWriter, r *http.Request) {
 		Success: true,
 		Message: "Token refreshed successfully",
 	})
-}
-
-// Customer signup
-
-// SignupView renders the customer signup HTML template.
-func (h *Handler) SignupView(w http.ResponseWriter, r *http.Request) {
-	h.tpl.ExecuteTemplate(w, "signup.html", nil)
 }
 
 // SignupSendOTP initiates email verification for a new customer signup.
@@ -269,13 +254,6 @@ func (h *Handler) SignupHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// Admin signup
-
-// AdminSignupView renders the admin signup HTML template.
-func (h *Handler) AdminSignupView(w http.ResponseWriter, r *http.Request) {
-	h.tpl.ExecuteTemplate(w, "admin_signup.html", nil)
-}
-
 // AdminSignupHandler processes the creation of a new super admin account.
 func (h *Handler) AdminSignupHandler(w http.ResponseWriter, r *http.Request) {
 	var req AdminSignupRequest
@@ -297,13 +275,6 @@ func (h *Handler) AdminSignupHandler(w http.ResponseWriter, r *http.Request) {
 	jsonwrite.WriteJSON(w, http.StatusOK, jsonwrite.APIResponse{
 		Success: true, Message: "Super Admin account created successfully!",
 	})
-}
-
-// Merchant signup
-
-// MerchantSignupView renders the merchant application HTML template.
-func (h *Handler) MerchantSignupView(w http.ResponseWriter, r *http.Request) {
-	h.tpl.ExecuteTemplate(w, "merchant_signup.html", nil)
 }
 
 // MerchantSignupHandler processes a new merchant application submission.
@@ -332,13 +303,6 @@ func (h *Handler) MerchantSignupHandler(w http.ResponseWriter, r *http.Request) 
 	jsonwrite.WriteJSON(w, http.StatusOK, jsonwrite.APIResponse{
 		Success: true, Message: "Merchant application submitted successfully",
 	})
-}
-
-// Forgot / reset password
-
-// ForgotPasswordView renders the forgot password HTML template.
-func (h *Handler) ForgotPasswordView(w http.ResponseWriter, r *http.Request) {
-	h.tpl.ExecuteTemplate(w, "forgot-password.html", nil)
 }
 
 // ForgotPasswordSendOTP initiates the password reset flow by sending an OTP.

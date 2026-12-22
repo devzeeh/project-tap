@@ -99,6 +99,7 @@ type TxnResponse struct {
 	PointsEarned  decimal.Decimal `json:"points_earned"`
 	Sender        string          `json:"sender"`
 	Receiver      string          `json:"receiver"`
+	ActionLabel   string          `json:"action_label"`
 }
 
 // Dashboard services
@@ -230,6 +231,17 @@ func buildTransactions(rows []Transaction) []Transaction {
 			Status:        r.Status,
 			ServiceFee:    0.00,
 			PointsEarned:  r.PointsEarned,
+			MerchantID:    r.MerchantID,
+			BusinessName:  r.BusinessName,
+			ActionLabel:   ResolveActionLabel(r.Type),
+		}
+
+		if r.BusinessName != "" {
+			t.MerchantName = r.BusinessName
+		} else if r.Description != "" {
+			t.MerchantName = r.Description
+		} else {
+			t.MerchantName = "Transaction"
 		}
 
 		transactions = append(transactions, t)
@@ -512,6 +524,7 @@ func (s *Service) GetUserTransactions(ctx context.Context, username string) ([]T
 			Status:        r.status,
 			ServiceFee:    0.00,
 			PointsEarned:  r.pointsEarned,
+			ActionLabel:   ResolveActionLabel(r.txnType),
 		}
 
 		if r.businessName != "" {
@@ -532,6 +545,22 @@ func (s *Service) GetUserTransactions(ctx context.Context, username string) ([]T
 	}
 
 	return transactions, nil
+}
+
+// ResolveActionLabel formats the grammatical action label based on transaction type.
+func ResolveActionLabel(txnType string) string {
+	switch strings.ToLower(txnType) {
+	case "transit", "fare":
+		return "Fare at"
+	case "topup", "top-up", "cashin", "cash-in":
+		return "Cash in from"
+	case "refund", "reversal":
+		return "Refund from"
+	case "withdrawal":
+		return "Withdrawal to"
+	default:
+		return "Purchase at"
+	}
 }
 
 // buildSenderReceiver derives display strings for who paid whom, based on

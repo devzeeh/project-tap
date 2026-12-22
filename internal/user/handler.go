@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html/template"
 	"io"
 	"log"
 	"net/http"
@@ -17,14 +16,12 @@ import (
 
 type Handler struct {
 	Store database.Store
-	Tpl   *template.Template
 	svc   *Service
-	tpl   *template.Template
 	cache *cache.RedisCache
 }
 
-func NewHandler(svc *Service, tpl *template.Template, cache *cache.RedisCache) *Handler {
-	return &Handler{Tpl: tpl, tpl: tpl, svc: svc, cache: cache}
+func NewHandler(svc *Service, cache *cache.RedisCache) *Handler {
+	return &Handler{svc: svc, cache: cache}
 }
 
 func (h *Handler) getDashboardUserWithCache(r *http.Request, username string) (*DashboardUser, error) {
@@ -41,32 +38,6 @@ func (h *Handler) getDashboardUserWithCache(r *http.Request, username string) (*
 
 	_ = h.cache.SetJSON(cacheKey, *user, cache.UserDashboardTTL())
 	return user, nil
-}
-
-// Dashboard
-
-func (h *Handler) DashboardView(w http.ResponseWriter, r *http.Request) {
-	username := r.PathValue("username")
-
-	user, err := h.getDashboardUserWithCache(r, username)
-	if err != nil {
-		log.Printf("DashboardView: failed for username %s: %v", username, err)
-		http.Redirect(w, r, "/login", http.StatusSeeOther)
-		return
-	}
-
-	data := struct {
-		Username string
-		User     *DashboardUser
-	}{
-		Username: username,
-		User:     user,
-	}
-
-	if err := h.Tpl.ExecuteTemplate(w, "dashboard.html", data); err != nil {
-		log.Println("DashboardView: error executing template:", err)
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-	}
 }
 
 func (h *Handler) DashboardUserHandler(w http.ResponseWriter, r *http.Request) {
@@ -90,27 +61,6 @@ func (h *Handler) DashboardUserHandler(w http.ResponseWriter, r *http.Request) {
 	default:
 		log.Printf("DashboardUserHandler: failed for username %s: %v", username, err)
 		jsonwrite.WriteJSON(w, http.StatusInternalServerError, jsonwrite.APIResponse{Success: false, Message: "Error fetching dashboard data"})
-	}
-}
-
-func (h *Handler) ProfileView(w http.ResponseWriter, r *http.Request) {
-	username := r.PathValue("username")
-
-	user, err := h.getDashboardUserWithCache(r, username)
-	if err != nil {
-		log.Printf("ProfileView: failed for username %s: %v", username, err)
-		http.Redirect(w, r, "/login", http.StatusSeeOther)
-		return
-	}
-
-	data := struct {
-		Username string
-		User     *DashboardUser
-	}{Username: username, User: user}
-
-	if err := h.Tpl.ExecuteTemplate(w, "profile.html", data); err != nil {
-		log.Println("ProfileView: error executing template:", err)
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 	}
 }
 
@@ -199,27 +149,6 @@ func (h *Handler) ProfileChangePassword(w http.ResponseWriter, r *http.Request) 
 	}
 }
 
-// Cards
-
-func (h *Handler) CardView(w http.ResponseWriter, r *http.Request) {
-	username := r.PathValue("username")
-	user, err := h.getDashboardUserWithCache(r, username)
-	if err != nil {
-		http.Redirect(w, r, "/login", http.StatusSeeOther)
-		return
-	}
-
-	data := struct {
-		Username string
-		User     *DashboardUser
-	}{Username: username, User: user}
-
-	if err := h.Tpl.ExecuteTemplate(w, "card.html", data); err != nil {
-		log.Println("Cardview: error executing template:", err)
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-	}
-}
-
 func (h *Handler) UpdateUserCardStatus(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	username := r.PathValue("username")
@@ -271,27 +200,6 @@ func (h *Handler) RequestReplacement(w http.ResponseWriter, r *http.Request) {
 	default:
 		log.Printf("RequestReplacement: failed for username %s: %v", username, err)
 		jsonwrite.WriteJSON(w, http.StatusInternalServerError, jsonwrite.APIResponse{Success: false, Message: "Failed to process card replacement"})
-	}
-}
-
-func (h *Handler) TopUpView(w http.ResponseWriter, r *http.Request) {
-	username := r.PathValue("username")
-
-	user, err := h.getDashboardUserWithCache(r, username)
-	if err != nil {
-		log.Printf("TopUpView: failed for username %s: %v", username, err)
-		http.Redirect(w, r, "/login", http.StatusSeeOther)
-		return
-	}
-
-	data := struct {
-		Username string
-		User     *DashboardUser
-	}{Username: username, User: user}
-
-	if err := h.Tpl.ExecuteTemplate(w, "customer_topup.html", data); err != nil {
-		log.Println("TopUpView: error executing template:", err)
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 	}
 }
 
@@ -367,53 +275,6 @@ func (h *Handler) SaveTopUpToDatabase(w http.ResponseWriter, r *http.Request) {
 	h.cache.InvalidateAdmin()
 
 	jsonwrite.WriteJSON(w, http.StatusOK, jsonwrite.APIResponse{Success: true, Message: "Top-up fully processed and saved"})
-}
-
-func (h *Handler) SettingsView(w http.ResponseWriter, r *http.Request) {
-	username := r.PathValue("username")
-
-	user, err := h.getDashboardUserWithCache(r, username)
-	if err != nil {
-		http.Redirect(w, r, "/login", http.StatusSeeOther)
-		return
-	}
-
-	data := struct {
-		Username string
-		User     *DashboardUser
-	}{
-		Username: username,
-		User:     user,
-	}
-
-	if err := h.Tpl.ExecuteTemplate(w, "settings.html", data); err != nil {
-		log.Println("TopUpView: error executing template:", err)
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-	}
-
-}
-
-func (h *Handler) TransactionView(w http.ResponseWriter, r *http.Request) {
-	username := r.PathValue("username")
-
-	user, err := h.getDashboardUserWithCache(r, username)
-	if err != nil {
-		http.Redirect(w, r, "/login", http.StatusSeeOther)
-		return
-	}
-
-	data := struct {
-		Username string
-		User     *DashboardUser
-	}{
-		Username: username,
-		User:     user,
-	}
-
-	if err := h.Tpl.ExecuteTemplate(w, "transaction.html", data); err != nil {
-		log.Println("SettingView: error executing template:", err)
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-	}
 }
 
 func (h *Handler) TransactionsJSONHandler(w http.ResponseWriter, r *http.Request) {
@@ -515,16 +376,5 @@ func (h *Handler) VerifyEmail(w http.ResponseWriter, r *http.Request) {
 	default:
 		log.Printf("VerifyEmail: failed for token: %v", err)
 		http.Error(w, "Failed to verify email", http.StatusInternalServerError)
-	}
-}
-
-// Helper
-
-func (h *Handler) renderTemplate(w http.ResponseWriter, name string, data any) {
-	if err := h.tpl.ExecuteTemplate(w, name, data); err != nil {
-		log.Printf("renderTemplate %s: %v", name, err)
-		jsonwrite.WriteJSON(w, http.StatusInternalServerError, jsonwrite.APIResponse{
-			Success: false, Message: "Internal Server Error",
-		})
 	}
 }

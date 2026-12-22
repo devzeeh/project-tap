@@ -2,7 +2,6 @@ package admin
 
 import (
 	"database/sql"
-	"html/template"
 	"time"
 
 	"github.com/shopspring/decimal"
@@ -47,26 +46,6 @@ type PaginatedMerchantsResult struct {
 	Limit      int                `json:"limit"`
 }
 
-// SimTerminal represents an active terminal for simulator testing.
-type SimTerminal struct {
-	TerminalID      string `json:"terminal_id"`
-	TerminalSN      string `json:"terminal_sn"`
-	DeviceName      string `json:"device_name"`
-	LocationDetails string `json:"location_details"`
-}
-
-// SimMerchant is a lightweight representation of a merchant, including their active terminals.
-type SimMerchant struct {
-	ID        string        `json:"id" db:"merchant_id"`
-	Name      string        `json:"name" db:"business_name"`
-	Terminals []SimTerminal `json:"terminals"`
-}
-
-// TerminalSimPageData holds data passed to the terminal_sim.html view.
-type TerminalSimPageData struct {
-	Merchants     []SimMerchant
-	MerchantsJSON template.JS
-}
 
 // ---------------------------------------------------------------------------
 // Terminal Models

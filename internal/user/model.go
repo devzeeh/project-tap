@@ -53,6 +53,7 @@ type Transaction struct {
 	MerchantID      string          `json:"merchant_id"`
 	ServiceFee      float64         `json:"service_fee"`
 	PointsEarned    decimal.Decimal `json:"points_earned"`
+	ActionLabel     string          `json:"action_label"`
 }
 
 // DashboardUser info struct for the user dashboard view

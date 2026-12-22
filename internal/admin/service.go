@@ -879,18 +879,18 @@ func (s *Service) GetTerminalRequests(page, limit int, status, search string) (T
 
 // ApproveTerminalRequest grants a merchant's hardware request by assigning them an available terminal.
 func (s *Service) ApproveTerminalRequest(requestID, adminUserID string, payload ApproveTerminalRequestPayload) error {
-	store := s.repo.store
-	tx, err := store.Begin()
+	tx, err := s.repo.store.Begin()
 	if err != nil {
 		return fmt.Errorf("begin tx: %w", err)
 	}
 	defer tx.Rollback()
 
-	var merchantID string
-	var terminalSN *string
-	var currentStatus string
-	if err := tx.QueryRow(`SELECT merchant_id, terminal_sn, status FROM terminal_requests WHERE request_id=?`, requestID).Scan(&merchantID, &terminalSN, &currentStatus); err != nil {
-		if err == sql.ErrNoRows {
+	var merchantID, currentStatus string
+	if err := tx.QueryRow(
+		`SELECT merchant_id, status FROM terminal_requests WHERE request_id=? FOR UPDATE`,
+		requestID,
+	).Scan(&merchantID, &currentStatus); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
 			return errors.New("terminal request not found")
 		}
 		return fmt.Errorf("query request: %w", err)
@@ -900,39 +900,69 @@ func (s *Service) ApproveTerminalRequest(requestID, adminUserID string, payload 
 	}
 
 	assignSN := payload.AssignTerminalSN
-	if assignSN == "" && terminalSN != nil {
-		assignSN = *terminalSN
-	}
 	if assignSN == "" {
 		return errors.New("a terminal must be assigned to approve this request")
 	}
 
-	var existingMerchantID *string
-	if err := tx.QueryRow(`SELECT merchant_id FROM terminals WHERE terminal_sn=?`, assignSN).Scan(&existingMerchantID); err == nil {
-		if existingMerchantID != nil && *existingMerchantID != merchantID {
-			return errors.New("terminal is already assigned to another merchant")
-		}
+	// Terminal must exist and be free (or already this merchant's)
+	var existingMerchantID sql.NullString
+	var termID, devName string
+	err = tx.QueryRow(
+		`SELECT terminal_id, device_name, merchant_id FROM terminals WHERE terminal_sn=? FOR UPDATE`,
+		assignSN,
+	).Scan(&termID, &devName, &existingMerchantID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errors.New("terminal not found")
+	}
+	if err != nil {
+		return fmt.Errorf("query terminal: %w", err)
+	}
+	if existingMerchantID.Valid && existingMerchantID.String != merchantID {
+		return errors.New("terminal is already assigned to another merchant")
 	}
 
-	if _, err = tx.Exec(`UPDATE terminal_requests SET status='approved', handled_by=?, handled_at=CURRENT_TIMESTAMP WHERE request_id=?`, adminUserID, requestID); err != nil {
+	// NULL-safe merchant lookup
+	var addr, city *string
+	if err := tx.QueryRow(
+		`SELECT business_address, city FROM merchants WHERE merchant_id=?`, merchantID,
+	).Scan(&addr, &city); err != nil {
+		return fmt.Errorf("query merchant: %w", err)
+	}
+	loc := ""
+	if addr != nil {
+		loc = *addr
+	}
+	if city != nil && *city != "" {
+		if loc != "" {
+			loc += ", "
+		}
+		loc += *city
+	}
+
+	res, err := tx.Exec(
+		`UPDATE terminals SET merchant_id=?, location_details=?, status='active' WHERE terminal_sn=?`,
+		merchantID, loc, assignSN,
+	)
+	if err != nil {
+		return fmt.Errorf("assign terminal: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return errors.New("terminal was not assigned")
+	}
+
+	if _, err := tx.Exec(
+		`UPDATE terminal_requests SET terminal_sn=?, status='approved', handled_by=?, handled_at=CURRENT_TIMESTAMP WHERE request_id=?`,
+		assignSN, adminUserID, requestID,
+	); err != nil {
 		return fmt.Errorf("update request: %w", err)
 	}
 
-	var businessAddress, city string
-	if err := tx.QueryRow(`SELECT business_address, city FROM merchants WHERE merchant_id=?`, merchantID).Scan(&businessAddress, &city); err == nil {
-		loc := businessAddress
-		if city != "" {
-			loc = businessAddress + ", " + city
-		}
-		if _, err = tx.Exec(`UPDATE terminals SET merchant_id=?, location_details=?, status='active' WHERE terminal_sn=?`, merchantID, loc, assignSN); err != nil {
-			return fmt.Errorf("assign terminal: %w", err)
-		}
-		var termID, devName string
-		_ = tx.QueryRow("SELECT terminal_id, device_name FROM terminals WHERE terminal_sn=?", assignSN).Scan(&termID, &devName)
-		_, _ = tx.Exec(`INSERT INTO terminal_assignment_logs 
-			(terminal_id, terminal_sn, merchant_id, action, device_name, location_details, performed_by, notes) 
-			VALUES (?, ?, ?, 'assigned', ?, ?, ?, ?)`,
-			termID, assignSN, merchantID, devName, loc, adminUserID, "Assigned via hardware terminal request")
+	if _, err := tx.Exec(`INSERT INTO terminal_assignment_logs
+		(terminal_id, terminal_sn, merchant_id, action, device_name, location_details, performed_by, notes)
+		VALUES (?, ?, ?, 'assigned', ?, ?, ?, ?)`,
+		termID, assignSN, merchantID, devName, loc, adminUserID, "Assigned via hardware terminal request",
+	); err != nil {
+		return fmt.Errorf("log assignment: %w", err)
 	}
 
 	return tx.Commit()
@@ -1181,204 +1211,6 @@ func (s *Service) GetXenditTransactions() ([]XenditTxnRow, error) {
 		}
 	}
 	return txns, nil
-}
-
-// ---------------------------------------------------------------------------
-// Terminal simulation
-// ---------------------------------------------------------------------------
-
-// GetSimMerchants retrieves active merchants and their active assigned terminals for the transaction simulator.
-// Terminals or merchants that are inactive, suspended, blocked, or removed are strictly excluded.
-func (s *Service) GetSimMerchants() []SimMerchant {
-	query := `
-		SELECT m.merchant_id, m.business_name,
-		       t.terminal_id, t.terminal_sn, t.device_name, COALESCE(t.location_details, '')
-		FROM merchants m
-		JOIN terminals t ON m.merchant_id = t.merchant_id
-		WHERE t.status = 'active'
-		  AND m.status IN ('active', 'approved')
-		ORDER BY m.business_name ASC, t.device_name ASC
-	`
-	rows, err := s.repo.store.Query(query)
-	if err != nil {
-		log.Printf("GetSimMerchants query: %v", err)
-		return []SimMerchant{}
-	}
-	defer rows.Close()
-
-	merchantMap := make(map[string]*SimMerchant)
-	var order []string
-
-	for rows.Next() {
-		var mID, mName, tID, tSN, tDev, tLoc string
-		if err := rows.Scan(&mID, &mName, &tID, &tSN, &tDev, &tLoc); err != nil {
-			log.Printf("GetSimMerchants scan: %v", err)
-			continue
-		}
-
-		merch, exists := merchantMap[mID]
-		if !exists {
-			merch = &SimMerchant{
-				ID:        mID,
-				Name:      mName,
-				Terminals: []SimTerminal{},
-			}
-			merchantMap[mID] = merch
-			order = append(order, mID)
-		}
-
-		merch.Terminals = append(merch.Terminals, SimTerminal{
-			TerminalID:      tID,
-			TerminalSN:      tSN,
-			DeviceName:      tDev,
-			LocationDetails: tLoc,
-		})
-	}
-
-	merchants := make([]SimMerchant, 0, len(order))
-	for _, id := range order {
-		merchants = append(merchants, *merchantMap[id])
-	}
-	return merchants
-}
-
-// SimTransaction executes a mocked payment or refund for testing and demonstration purposes.
-func (s *Service) SimTransaction(req SimRequest) (decimal.Decimal, error) {
-	store := s.repo.store
-
-	req.CardNumber = strings.TrimSpace(req.CardNumber)
-	req.TerminalID = strings.TrimSpace(req.TerminalID)
-	req.MerchantID = strings.TrimSpace(req.MerchantID)
-
-	if req.CardNumber == "" {
-		return decimal.Zero, errors.New("Card number or RFID UID is required.")
-	}
-	if req.TerminalID == "" {
-		return decimal.Zero, errors.New("Please select an active terminal to proceed.")
-	}
-	if req.MerchantID == "" {
-		return decimal.Zero, errors.New("Please select an active merchant.")
-	}
-	if req.Amount.LessThanOrEqual(decimal.Zero) {
-		return decimal.Zero, errors.New("Transaction amount must be greater than ₱0.00.")
-	}
-
-	// 1. Validate Terminal (must be active and assigned to the selected merchant)
-	var termStatus, termMerchantID, termDeviceName string
-	err := store.QueryRow(`SELECT status, merchant_id, device_name FROM terminals WHERE terminal_id = ? OR terminal_sn = ?`, req.TerminalID, req.TerminalID).
-		Scan(&termStatus, &termMerchantID, &termDeviceName)
-	if err != nil {
-		if err == sql.ErrNoRows {
-			return decimal.Zero, errors.New("Selected terminal does not exist or has been removed.")
-		}
-		return decimal.Zero, fmt.Errorf("query terminal: %w", err)
-	}
-	if termStatus != "active" {
-		return decimal.Zero, fmt.Errorf("Selected terminal '%s' is %s and cannot process payments.", termDeviceName, termStatus)
-	}
-	if termMerchantID != req.MerchantID {
-		return decimal.Zero, errors.New("Selected terminal is not assigned to the chosen merchant.")
-	}
-
-	// 2. Validate Merchant (must be active or approved)
-	var merchStatus, merchName string
-	var commissionRate decimal.Decimal
-	err = store.QueryRow(`SELECT status, business_name, commission_rate FROM merchants WHERE merchant_id = ?`, req.MerchantID).
-		Scan(&merchStatus, &merchName, &commissionRate)
-	if err != nil {
-		if err == sql.ErrNoRows {
-			return decimal.Zero, errors.New("Selected merchant not found.")
-		}
-		return decimal.Zero, fmt.Errorf("query merchant: %w", err)
-	}
-	if merchStatus != "active" && merchStatus != "approved" {
-		return decimal.Zero, fmt.Errorf("Merchant '%s' is %s and cannot accept payments.", merchName, merchStatus)
-	}
-
-	// 3. Validate Card (lookup by card_number OR card_uid)
-	var actualCardNumber string
-	var balance decimal.Decimal
-	var cardStatus string
-	var cardUserID *string
-	err = store.QueryRow(`SELECT card_number, balance, status, user_id FROM cards WHERE card_number = ? OR card_uid = ?`, req.CardNumber, req.CardNumber).
-		Scan(&actualCardNumber, &balance, &cardStatus, &cardUserID)
-	if err != nil {
-		if err == sql.ErrNoRows {
-			return decimal.Zero, errors.New("Card not found. Please verify the card number or RFID UID.")
-		}
-		return decimal.Zero, fmt.Errorf("query card: %w", err)
-	}
-	switch cardStatus {
-	case "blocked":
-		return decimal.Zero, errors.New("Card is blocked. Transactions are denied.")
-	case "lost":
-		return decimal.Zero, errors.New("Card is reported lost and deactivated.")
-	case "inactive":
-		return decimal.Zero, errors.New("Card is inactive. Please activate your card before tapping.")
-	default:
-		if cardStatus != "active" {
-			return decimal.Zero, fmt.Errorf("Card status is %s.", cardStatus)
-		}
-	}
-	if cardUserID == nil || *cardUserID == "" {
-		return decimal.Zero, errors.New("Card is not linked to any registered user account.")
-	}
-
-	// 4. Validate Balance
-	if req.Type != "Refund" && balance.LessThan(req.Amount) {
-		return decimal.Zero, fmt.Errorf("Insufficient balance. Available card balance is ₱%s, but required amount is ₱%s.", balance.StringFixed(2), req.Amount.StringFixed(2))
-	}
-
-	serviceFee := req.Amount.Mul(commissionRate.Div(decimal.NewFromFloat(100)))
-	loyaltyPoints := req.Amount.Mul(decimal.NewFromFloat(0.002))
-
-	tx, err := store.Begin()
-	if err != nil {
-		return decimal.Zero, fmt.Errorf("begin tx: %w", err)
-	}
-	defer tx.Rollback()
-
-	if req.Type == "Refund" {
-		_, err = tx.Exec(`UPDATE cards SET balance = balance + ?, loyalty_points = GREATEST(0, loyalty_points - ?) WHERE card_number = ?`, req.Amount, loyaltyPoints, actualCardNumber)
-	} else {
-		_, err = tx.Exec(`UPDATE cards SET balance = balance - ?, loyalty_points = loyalty_points + ? WHERE card_number = ?`, req.Amount, loyaltyPoints, actualCardNumber)
-	}
-	if err != nil {
-		return decimal.Zero, fmt.Errorf("update card balance: %w", err)
-	}
-
-	transactionID := fmt.Sprintf("TXN-SIM-%d", time.Now().UnixNano())
-
-	var processedBy string
-	_ = store.QueryRow("SELECT user_id FROM merchants WHERE merchant_id = ?", req.MerchantID).Scan(&processedBy)
-	if processedBy == "" {
-		_ = store.QueryRow("SELECT user_id FROM users WHERE role = 'super_admin' LIMIT 1").Scan(&processedBy)
-	}
-
-	dbType := "payment"
-	statusVal := "completed"
-	desc := fmt.Sprintf("Payment via terminal (%s)", termDeviceName)
-	switch req.Type {
-	case "Refund":
-		dbType = "refund"
-		statusVal = "refunded"
-		desc = fmt.Sprintf("Refund via terminal (%s)", termDeviceName)
-	case "Fare":
-		desc = fmt.Sprintf("Transport fare payment (%s)", termDeviceName)
-	}
-
-	_, err = tx.Exec(`INSERT INTO transactions 
-		(transaction_id, card_number, user_id, merchant_id, terminal_id, transaction_type, amount, service_fee, processed_by, points_earned, status, description) 
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		transactionID, actualCardNumber, *cardUserID, req.MerchantID, req.TerminalID, dbType, req.Amount, serviceFee, processedBy, loyaltyPoints, statusVal, desc)
-	if err != nil {
-		return decimal.Zero, fmt.Errorf("insert transaction: %w", err)
-	}
-
-	if err := tx.Commit(); err != nil {
-		return decimal.Zero, fmt.Errorf("commit: %w", err)
-	}
-	return serviceFee, nil
 }
 
 // GetUsernameByCardNumber returns the username for the owner of the given card number.
