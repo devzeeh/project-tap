@@ -46,11 +46,6 @@ type PaginatedMerchantsResult struct {
 	Limit      int                `json:"limit"`
 }
 
-// SimMerchant is a lightweight representation of a merchant, often used in dropdowns or simple lists.
-type SimMerchant struct {
-	ID   string `db:"merchant_id"`
-	Name string `db:"business_name"`
-}
 
 // ---------------------------------------------------------------------------
 // Terminal Models
@@ -95,6 +90,21 @@ type TerminalRequestsResult struct {
 	TotalItems  int
 	CurrentPage int
 	TotalPages  int
+}
+
+// TerminalAssignmentLog records an audit snapshot of terminal custody changes.
+type TerminalAssignmentLog struct {
+	ID              int64     `json:"id" db:"id"`
+	TerminalID      string    `json:"terminal_id" db:"terminal_id"`
+	TerminalSN      string    `json:"terminal_sn" db:"terminal_sn"`
+	MerchantID      string    `json:"merchant_id" db:"merchant_id"`
+	BusinessName    string    `json:"business_name,omitempty" db:"business_name"`
+	Action          string    `json:"action" db:"action"`
+	DeviceName      string    `json:"device_name" db:"device_name"`
+	LocationDetails string    `json:"location_details" db:"location_details"`
+	PerformedBy     string    `json:"performed_by" db:"performed_by"`
+	Notes           string    `json:"notes" db:"notes"`
+	CreatedAt       time.Time `json:"created_at" db:"created_at"`
 }
 
 // ---------------------------------------------------------------------------

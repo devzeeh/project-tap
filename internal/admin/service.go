@@ -25,9 +25,33 @@ type Service struct {
 	repo *Repository
 }
 
+// ensureTerminalLogsTable verifies that the terminal_assignment_logs table exists.
+func (s *Service) ensureTerminalLogsTable() error {
+	query := `CREATE TABLE IF NOT EXISTS terminal_assignment_logs (
+		id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+		terminal_id VARCHAR(50) NOT NULL,
+		terminal_sn VARCHAR(50) NOT NULL,
+		merchant_id VARCHAR(50) NOT NULL,
+		action ENUM('assigned','unassigned','merchant_deleted','maintenance') NOT NULL,
+		device_name VARCHAR(100) DEFAULT NULL,
+		location_details VARCHAR(255) DEFAULT NULL,
+		performed_by VARCHAR(50) DEFAULT NULL,
+		notes VARCHAR(255) DEFAULT NULL,
+		created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+		KEY idx_terminal_sn (terminal_sn),
+		KEY idx_terminal_id (terminal_id),
+		KEY idx_merchant_id (merchant_id),
+		KEY idx_performed_by (performed_by)
+	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;`
+	_, err := s.repo.store.Exec(query)
+	return err
+}
+
 // NewService creates a new admin Service with the required dependencies.
 func NewService(repo *Repository) *Service {
-	return &Service{repo: repo}
+	svc := &Service{repo: repo}
+	_ = svc.ensureTerminalLogsTable()
+	return svc
 }
 
 // ---------------------------------------------------------------------------
@@ -39,11 +63,38 @@ func (s *Service) GetDashboardData() (structs.AdminDashboardData, error) {
 	store := s.repo.store
 	var data structs.AdminDashboardData
 
-	if err := store.QueryRow(`SELECT COALESCE(SUM(service_fee), 0.00) FROM transactions WHERE transaction_type IN ('payment', 'topup', 'withdrawal')`).Scan(&data.GrossRevenue); err != nil {
-		return data, fmt.Errorf("gross revenue: %w", err)
+	// Gross Volume (TPV): Total face value of all incoming cash flow across the platform.
+	// Includes all completed customer top-ups (loaded balance + top-up fee), payment transactions, and withdrawals,
+	// minus completed refunds and reversals.
+	var grossVolume decimal.Decimal
+	err := store.QueryRow(`
+		SELECT COALESCE(SUM(
+			CASE 
+				WHEN transaction_type = 'topup' AND status = 'completed' THEN (amount + COALESCE(service_fee, 0.00))
+				WHEN transaction_type IN ('payment', 'withdrawal') AND status = 'completed' THEN amount
+				WHEN transaction_type IN ('refund', 'reversal') AND status IN ('completed', 'refunded') THEN -amount
+				ELSE 0.00 
+			END
+		), 0.00) 
+		FROM transactions`).Scan(&grossVolume)
+	if err != nil {
+		return data, fmt.Errorf("gross volume: %w", err)
 	}
+	data.GrossRevenue = grossVolume
+	data.GrossVolume = grossVolume
 
-	if err := store.QueryRow(`SELECT COALESCE(SUM(CASE WHEN transaction_type IN ('payment','topup','withdrawal') THEN service_fee WHEN transaction_type IN ('refund','reversal') THEN -service_fee ELSE 0 END), 0.00) FROM transactions`).Scan(&data.NetRevenue); err != nil {
+	// Net Revenue (Platform Take): Actual platform fee earnings collected by UniCard.
+	// Includes all convenience fees and merchant commission slices, minus refunded/reversed fees.
+	err = store.QueryRow(`
+		SELECT COALESCE(SUM(
+			CASE 
+				WHEN transaction_type IN ('payment', 'topup', 'withdrawal') AND status = 'completed' THEN service_fee 
+				WHEN transaction_type IN ('refund', 'reversal') AND status IN ('completed', 'refunded') THEN -service_fee 
+				ELSE 0.00 
+			END
+		), 0.00) 
+		FROM transactions`).Scan(&data.NetRevenue)
+	if err != nil {
 		return data, fmt.Errorf("net revenue: %w", err)
 	}
 
@@ -334,6 +385,13 @@ func (s *Service) ApproveMerchant(ctx context.Context, merchantID, adminUsername
 		return fmt.Errorf("assign terminal: %w", err)
 	}
 
+	var termID string
+	_ = tx.QueryRow("SELECT terminal_id FROM terminals WHERE terminal_sn=?", assignSN).Scan(&termID)
+	_, _ = tx.Exec(`INSERT INTO terminal_assignment_logs 
+		(terminal_id, terminal_sn, merchant_id, action, device_name, location_details, performed_by, notes) 
+		VALUES (?, ?, ?, 'assigned', ?, ?, ?, ?)`,
+		termID, assignSN, merchantID, deviceName, businessAddress, adminUserID, "Assigned upon merchant onboarding approval")
+
 	if requestID != "" {
 		_, _ = tx.Exec("UPDATE terminal_requests SET status='approved', handled_by=?, handled_at=CURRENT_TIMESTAMP WHERE request_id=?", adminUserID, requestID)
 	}
@@ -417,8 +475,9 @@ func (s *Service) SuspendMerchant(merchantID string, req SuspendMerchantRequest)
 	return nil
 }
 
-// DeleteMerchant permanently removes a merchant profile and unassigns any linked terminals.
-func (s *Service) DeleteMerchant(merchantID string) error {
+// DeleteMerchant permanently removes a merchant profile and unassigns any linked terminals with custody audit logging.
+func (s *Service) DeleteMerchant(merchantID, adminUsername string) error {
+	_ = s.ensureTerminalLogsTable()
 	store := s.repo.store
 	tx, err := store.Begin()
 	if err != nil {
@@ -429,6 +488,50 @@ func (s *Service) DeleteMerchant(merchantID string) error {
 	var merchantUserID, ownerName, merchantEmail string
 	if err := tx.QueryRow("SELECT user_id, owner_name, business_email FROM merchants WHERE merchant_id=?", merchantID).Scan(&merchantUserID, &ownerName, &merchantEmail); err != nil {
 		return errors.New("merchant not found")
+	}
+
+	var adminUserID sql.NullString
+	if adminUsername != "" {
+		_ = tx.QueryRow("SELECT user_id FROM users WHERE username=?", adminUsername).Scan(&adminUserID)
+	}
+
+	// 1. Fetch all terminals currently assigned to this merchant
+	rows, err := tx.Query("SELECT terminal_id, terminal_sn, device_name, location_details FROM terminals WHERE merchant_id=?", merchantID)
+	if err != nil {
+		return fmt.Errorf("query terminals for unassignment: %w", err)
+	}
+	type termSnapshot struct {
+		terminalID, terminalSN, deviceName string
+		locationDetails                    sql.NullString
+	}
+	var assignedTerminals []termSnapshot
+	for rows.Next() {
+		var t termSnapshot
+		if err := rows.Scan(&t.terminalID, &t.terminalSN, &t.deviceName, &t.locationDetails); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan terminal snapshot: %w", err)
+		}
+		assignedTerminals = append(assignedTerminals, t)
+	}
+	rows.Close()
+
+	// 2. Insert custody audit logs for each unassigned terminal
+	for _, t := range assignedTerminals {
+		var loc string
+		if t.locationDetails.Valid {
+			loc = t.locationDetails.String
+		}
+		var performedBy *string
+		if adminUserID.Valid && adminUserID.String != "" {
+			performedBy = &adminUserID.String
+		}
+		_, err = tx.Exec(`INSERT INTO terminal_assignment_logs 
+			(terminal_id, terminal_sn, merchant_id, action, device_name, location_details, performed_by, notes) 
+			VALUES (?, ?, ?, 'merchant_deleted', ?, ?, ?, ?)`,
+			t.terminalID, t.terminalSN, merchantID, t.deviceName, loc, performedBy, "Merchant profile deleted by admin; terminal unassigned")
+		if err != nil {
+			return fmt.Errorf("log terminal unassignment: %w", err)
+		}
 	}
 
 	if _, err = tx.Exec("UPDATE terminals SET merchant_id=NULL, location_details='', status='inactive' WHERE merchant_id=?", merchantID); err != nil {
@@ -450,9 +553,11 @@ func (s *Service) DeleteMerchant(merchantID string) error {
 }
 
 // ApproveMerchantDocuments marks a merchant's uploaded verification documents as approved.
-func (s *Service) ApproveMerchantDocuments(merchantID string) error {
+func (s *Service) ApproveMerchantDocuments(merchantID string) (string, error) {
+	var username string
+	_ = s.repo.store.QueryRow(`SELECT u.username FROM merchants m JOIN users u ON m.user_id = u.user_id WHERE m.merchant_id = ?`, merchantID).Scan(&username)
 	_, err := s.repo.store.Exec("UPDATE merchants SET document_status='approved', message='Your newly uploaded documents have been approved.' WHERE merchant_id=?", merchantID)
-	return err
+	return username, err
 }
 
 // AddMerchants processes a batch onboarding request for multiple new merchants.
@@ -478,7 +583,7 @@ func (s *Service) AddMerchants(ctx context.Context, reqs []AddMerchantRequest) e
 	}
 	defer merchStmt.Close()
 
-	termStmt, err := tx.Prepare(`UPDATE terminals SET merchant_id=?, location_details=?, status='active' WHERE terminal_sn=?`)
+	termStmt, err := tx.Prepare(`UPDATE terminals SET merchant_id=?, device_name=COALESCE(NULLIF(?, ''), device_name), location_details=?, status='active' WHERE terminal_sn=?`)
 	if err != nil {
 		return fmt.Errorf("prepare terminal stmt: %w", err)
 	}
@@ -521,9 +626,16 @@ func (s *Service) AddMerchants(ctx context.Context, reqs []AddMerchantRequest) e
 			return fmt.Errorf("merchant #%d: create merchant profile: %w", i+1, err)
 		}
 
-		if _, err = termStmt.Exec(userID, req.BusinessAddress, req.TerminalSN); err != nil {
+		if _, err = termStmt.Exec(merchantID, req.DeviceName, req.BusinessAddress, req.TerminalSN); err != nil {
 			return fmt.Errorf("merchant #%d: register terminal: %w", i+1, err)
 		}
+
+		var termID string
+		_ = tx.QueryRow("SELECT terminal_id FROM terminals WHERE terminal_sn=?", req.TerminalSN).Scan(&termID)
+		_, _ = tx.Exec(`INSERT INTO terminal_assignment_logs 
+			(terminal_id, terminal_sn, merchant_id, action, device_name, location_details, performed_by, notes) 
+			VALUES (?, ?, ?, 'assigned', ?, ?, ?, ?)`,
+			termID, req.TerminalSN, merchantID, req.DeviceName, req.BusinessAddress, "super_admin", "Assigned during merchant manual onboarding")
 	}
 
 	return tx.Commit()
@@ -632,6 +744,51 @@ func (s *Service) GetUnassignedTerminals() ([]UnassignedTerminalData, error) {
 	return terminals, nil
 }
 
+// GetTerminalLogs retrieves the custody and assignment audit history for a specific terminal.
+func (s *Service) GetTerminalLogs(identifier string) ([]TerminalAssignmentLog, error) {
+	_ = s.ensureTerminalLogsTable()
+	query := `
+		SELECT l.id, l.terminal_id, l.terminal_sn, l.merchant_id, COALESCE(m.business_name, ''),
+		       l.action, COALESCE(l.device_name, ''), COALESCE(l.location_details, ''),
+		       COALESCE(l.performed_by, ''), COALESCE(l.notes, ''), l.created_at
+		FROM terminal_assignment_logs l
+		LEFT JOIN merchants m ON l.merchant_id = m.merchant_id
+		WHERE l.terminal_sn = ? OR l.terminal_id = ?
+		ORDER BY l.created_at DESC, l.id DESC
+	`
+	rows, err := s.repo.store.Query(query, identifier, identifier)
+	if err != nil {
+		return nil, fmt.Errorf("query terminal logs: %w", err)
+	}
+	defer rows.Close()
+
+	var logs []TerminalAssignmentLog
+	for rows.Next() {
+		var logEntry TerminalAssignmentLog
+		if err := rows.Scan(
+			&logEntry.ID,
+			&logEntry.TerminalID,
+			&logEntry.TerminalSN,
+			&logEntry.MerchantID,
+			&logEntry.BusinessName,
+			&logEntry.Action,
+			&logEntry.DeviceName,
+			&logEntry.LocationDetails,
+			&logEntry.PerformedBy,
+			&logEntry.Notes,
+			&logEntry.CreatedAt,
+		); err != nil {
+			log.Printf("GetTerminalLogs scan: %v", err)
+			continue
+		}
+		logs = append(logs, logEntry)
+	}
+	if logs == nil {
+		logs = []TerminalAssignmentLog{}
+	}
+	return logs, nil
+}
+
 // ---------------------------------------------------------------------------
 // Terminal requests
 // ---------------------------------------------------------------------------
@@ -722,18 +879,18 @@ func (s *Service) GetTerminalRequests(page, limit int, status, search string) (T
 
 // ApproveTerminalRequest grants a merchant's hardware request by assigning them an available terminal.
 func (s *Service) ApproveTerminalRequest(requestID, adminUserID string, payload ApproveTerminalRequestPayload) error {
-	store := s.repo.store
-	tx, err := store.Begin()
+	tx, err := s.repo.store.Begin()
 	if err != nil {
 		return fmt.Errorf("begin tx: %w", err)
 	}
 	defer tx.Rollback()
 
-	var merchantID string
-	var terminalSN *string
-	var currentStatus string
-	if err := tx.QueryRow(`SELECT merchant_id, terminal_sn, status FROM terminal_requests WHERE request_id=?`, requestID).Scan(&merchantID, &terminalSN, &currentStatus); err != nil {
-		if err == sql.ErrNoRows {
+	var merchantID, currentStatus string
+	if err := tx.QueryRow(
+		`SELECT merchant_id, status FROM terminal_requests WHERE request_id=? FOR UPDATE`,
+		requestID,
+	).Scan(&merchantID, &currentStatus); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
 			return errors.New("terminal request not found")
 		}
 		return fmt.Errorf("query request: %w", err)
@@ -743,33 +900,69 @@ func (s *Service) ApproveTerminalRequest(requestID, adminUserID string, payload 
 	}
 
 	assignSN := payload.AssignTerminalSN
-	if assignSN == "" && terminalSN != nil {
-		assignSN = *terminalSN
-	}
 	if assignSN == "" {
 		return errors.New("a terminal must be assigned to approve this request")
 	}
 
-	var existingMerchantID *string
-	if err := tx.QueryRow(`SELECT merchant_id FROM terminals WHERE terminal_sn=?`, assignSN).Scan(&existingMerchantID); err == nil {
-		if existingMerchantID != nil && *existingMerchantID != merchantID {
-			return errors.New("terminal is already assigned to another merchant")
-		}
+	// Terminal must exist and be free (or already this merchant's)
+	var existingMerchantID sql.NullString
+	var termID, devName string
+	err = tx.QueryRow(
+		`SELECT terminal_id, device_name, merchant_id FROM terminals WHERE terminal_sn=? FOR UPDATE`,
+		assignSN,
+	).Scan(&termID, &devName, &existingMerchantID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errors.New("terminal not found")
+	}
+	if err != nil {
+		return fmt.Errorf("query terminal: %w", err)
+	}
+	if existingMerchantID.Valid && existingMerchantID.String != merchantID {
+		return errors.New("terminal is already assigned to another merchant")
 	}
 
-	if _, err = tx.Exec(`UPDATE terminal_requests SET status='approved', handled_by=?, handled_at=CURRENT_TIMESTAMP WHERE request_id=?`, adminUserID, requestID); err != nil {
+	// NULL-safe merchant lookup
+	var addr, city *string
+	if err := tx.QueryRow(
+		`SELECT business_address, city FROM merchants WHERE merchant_id=?`, merchantID,
+	).Scan(&addr, &city); err != nil {
+		return fmt.Errorf("query merchant: %w", err)
+	}
+	loc := ""
+	if addr != nil {
+		loc = *addr
+	}
+	if city != nil && *city != "" {
+		if loc != "" {
+			loc += ", "
+		}
+		loc += *city
+	}
+
+	res, err := tx.Exec(
+		`UPDATE terminals SET merchant_id=?, location_details=?, status='active' WHERE terminal_sn=?`,
+		merchantID, loc, assignSN,
+	)
+	if err != nil {
+		return fmt.Errorf("assign terminal: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return errors.New("terminal was not assigned")
+	}
+
+	if _, err := tx.Exec(
+		`UPDATE terminal_requests SET terminal_sn=?, status='approved', handled_by=?, handled_at=CURRENT_TIMESTAMP WHERE request_id=?`,
+		assignSN, adminUserID, requestID,
+	); err != nil {
 		return fmt.Errorf("update request: %w", err)
 	}
 
-	var businessAddress, city string
-	if err := tx.QueryRow(`SELECT business_address, city FROM merchants WHERE merchant_id=?`, merchantID).Scan(&businessAddress, &city); err == nil {
-		loc := businessAddress
-		if city != "" {
-			loc = businessAddress + ", " + city
-		}
-		if _, err = tx.Exec(`UPDATE terminals SET merchant_id=?, location_details=?, status='active' WHERE terminal_sn=?`, merchantID, loc, assignSN); err != nil {
-			return fmt.Errorf("assign terminal: %w", err)
-		}
+	if _, err := tx.Exec(`INSERT INTO terminal_assignment_logs
+		(terminal_id, terminal_sn, merchant_id, action, device_name, location_details, performed_by, notes)
+		VALUES (?, ?, ?, 'assigned', ?, ?, ?, ?)`,
+		termID, assignSN, merchantID, devName, loc, adminUserID, "Assigned via hardware terminal request",
+	); err != nil {
+		return fmt.Errorf("log assignment: %w", err)
 	}
 
 	return tx.Commit()
@@ -920,7 +1113,9 @@ func (s *Service) GetAllTransactions() ([]TxnRow, error) {
 	for rows.Next() {
 		var t TxnRow
 		var cardNumber *string
-		if err := rows.Scan(&t.TransactionID, &t.TerminalID, &t.Date, &t.Time, &t.Type, &t.Amount, &t.Status, &t.Description, &t.MerchantName, &t.MerchantID, &t.PointsEarned, &cardNumber, &t.CustomerName, &t.ServiceFee); err != nil {
+		if err := rows.Scan(&t.TransactionID, &t.TerminalID, &t.Date, &t.Time, &t.Type,
+			&t.Amount, &t.Status, &t.Description, &t.MerchantName, &t.MerchantID,
+			&t.PointsEarned, &cardNumber, &t.CustomerName, &t.ServiceFee); err != nil {
 			log.Printf("GetAllTransactions: scan: %v", err)
 			continue
 		}
@@ -1018,114 +1213,12 @@ func (s *Service) GetXenditTransactions() ([]XenditTxnRow, error) {
 	return txns, nil
 }
 
-// ---------------------------------------------------------------------------
-// Terminal simulation
-// ---------------------------------------------------------------------------
-
-// GetSimMerchants retrieves a lightweight list of merchants for the transaction simulator.
-func (s *Service) GetSimMerchants() []SimMerchant {
-	rows, err := s.repo.store.Query("SELECT merchant_id, business_name FROM merchants")
-	if err != nil {
-		return nil
-	}
-	defer rows.Close()
-
-	var merchants []SimMerchant
-	for rows.Next() {
-		var m SimMerchant
-		if err := rows.Scan(&m.ID, &m.Name); err == nil {
-			merchants = append(merchants, m)
-		}
-	}
-	return merchants
+// GetUsernameByCardNumber returns the username for the owner of the given card number.
+func (s *Service) GetUsernameByCardNumber(cardNumber string) string {
+	return s.repo.GetUsernameByCardNumber(cardNumber)
 }
 
-// SimTransaction executes a mocked payment or refund for testing and demonstration purposes.
-func (s *Service) SimTransaction(req SimRequest) (decimal.Decimal, error) {
-	store := s.repo.store
-
-	var balance decimal.Decimal
-	var status string
-	var userID *string
-	if err := store.QueryRow(`SELECT balance, status, user_id FROM cards WHERE card_number=?`, req.CardNumber).Scan(&balance, &status, &userID); err != nil {
-		if err == sql.ErrNoRows {
-			return decimal.Zero, errors.New("card not found")
-		}
-		return decimal.Zero, fmt.Errorf("query card: %w", err)
-	}
-	if status != "active" {
-		return decimal.Zero, errors.New("card is not active")
-	}
-	if userID == nil || *userID == "" {
-		return decimal.Zero, errors.New("card is not linked to any user")
-	}
-	if req.Type != "Refund" && balance.LessThan(req.Amount) {
-		return decimal.Zero, errors.New("insufficient balance")
-	}
-
-	var commissionRate decimal.Decimal
-	if err := store.QueryRow("SELECT commission_rate FROM merchants WHERE merchant_id=?", req.MerchantID).Scan(&commissionRate); err != nil {
-		commissionRate = decimal.NewFromFloat(2)
-	}
-
-	serviceFee := req.Amount.Mul(commissionRate.Div(decimal.NewFromFloat(100)))
-	loyaltyPoints := req.Amount.Mul(decimal.NewFromFloat(0.002))
-
-	tx, err := store.Begin()
-	if err != nil {
-		return decimal.Zero, fmt.Errorf("begin tx: %w", err)
-	}
-	defer tx.Rollback()
-
-	if req.Type == "Refund" {
-		_, err = tx.Exec(`UPDATE cards SET balance=balance+?, loyalty_points=loyalty_points-? WHERE card_number=?`, req.Amount, loyaltyPoints, req.CardNumber)
-	} else {
-		_, err = tx.Exec(`UPDATE cards SET balance=balance-?, loyalty_points=loyalty_points+? WHERE card_number=?`, req.Amount, loyaltyPoints, req.CardNumber)
-	}
-	if err != nil {
-		return decimal.Zero, fmt.Errorf("update card balance: %w", err)
-	}
-
-	transactionID := fmt.Sprintf("TXN-SIM-%d", time.Now().UnixNano())
-
-	var terminalID string
-	if err := store.QueryRow("SELECT terminal_id FROM terminals LIMIT 1").Scan(&terminalID); err != nil {
-		terminalID = "TRM-SIM-001"
-	}
-	var processedBy string
-	if err := store.QueryRow("SELECT user_id FROM users LIMIT 1").Scan(&processedBy); err != nil {
-		processedBy = "USR-SIM-001"
-	}
-
-	dbType := "payment"
-	description := "Card Payment"
-	netMerchantPayout := req.Amount.Sub(serviceFee)
-	if req.Type == "Refund" {
-		dbType = "refund"
-		description = "Payment Refund"
-		netMerchantPayout = req.Amount.Neg()
-	}
-
-	var uid string
-	_ = tx.QueryRow("SELECT user_id FROM cards WHERE card_number=?", req.CardNumber).Scan(&uid)
-
-	_, err = tx.Exec(`INSERT INTO transactions (
-		transaction_id, card_number, user_id, merchant_id, terminal_id, 
-		transaction_type, amount, service_fee, net_merchant_payout, 
-		processed_by, points_earned, status, description
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?)`,
-		transactionID, req.CardNumber, uid, req.MerchantID, terminalID, 
-		dbType, req.Amount, serviceFee, netMerchantPayout, 
-		processedBy, loyaltyPoints, description)
-	if err != nil {
-		return decimal.Zero, fmt.Errorf("insert transaction: %w", err)
-	}
-
-	// Also fix any previous simulation transactions that were stuck in pending
-	_, _ = tx.Exec(`UPDATE transactions SET status = 'completed', net_merchant_payout = amount - service_fee, description = 'Card Payment' WHERE transaction_id LIKE 'TXN-SIM-%' AND status = 'pending'`)
-
-	if err := tx.Commit(); err != nil {
-		return decimal.Zero, fmt.Errorf("commit: %w", err)
-	}
-	return serviceFee, nil
+// GetMerchantUsernameByID returns the username of the user managing the given merchant ID.
+func (s *Service) GetMerchantUsernameByID(merchantID string) string {
+	return s.repo.GetMerchantUsernameByID(merchantID)
 }

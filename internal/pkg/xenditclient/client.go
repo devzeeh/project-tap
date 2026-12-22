@@ -24,7 +24,7 @@ func GetAllTransactions() (*balance_and_transaction.TransactionsResponse, error)
 	
 	resp, _, err := req.Execute()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get transactions from Xendit: %w", err)
+		return nil, fmt.Errorf("failed to get transactions from Xendit: %v", err)
 	}
 
 	return resp, nil

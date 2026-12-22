@@ -1,4 +1,4 @@
-package merchant
+	package merchant
 
 import (
 	"context"
@@ -10,6 +10,8 @@ import (
 
 	"github.com/shopspring/decimal"
 )
+
+var ErrWithdrawalNotFound = errors.New("withdrawal transaction not found")
 
 // Repository handles simple, reusable DB queries for the merchant package.
 type Repository struct {
@@ -122,10 +124,10 @@ func (r *Repository) GetDocumentPath(ctx context.Context, username, column strin
 	return path, nil
 }
 
-// UpdateDocumentPath stores the new document path and resets document_status to Pending.
+// UpdateDocumentPath stores the new document path and resets document_status to pending.
 func (r *Repository) UpdateDocumentPath(ctx context.Context, username, column, dbPath string) error {
 	query := fmt.Sprintf(`
-		UPDATE merchants SET %s = ?, document_status = 'Pending'
+		UPDATE merchants SET %s = ?, document_status = 'pending', message = 'New documents uploaded. Awaiting admin review.'
 		WHERE user_id = (SELECT user_id FROM users WHERE username = ?)`, column)
 
 	if _, err := r.store.ExecContext(ctx, query, dbPath, username); err != nil {
@@ -207,13 +209,23 @@ func (r *Repository) GetRevenueSummary(ctx context.Context, merchantID string) (
 	var s RevenueSummary
 	err := r.store.QueryRowContext(ctx, `
 		SELECT 
-			COALESCE(SUM(amount), 0), 
-			COALESCE(SUM(service_fee), 0), 
-			COALESCE(SUM(net_merchant_payout), 0)
+			COALESCE(SUM(CASE WHEN transaction_type = 'payment' AND status IN ('completed', 'refunded') THEN amount ELSE 0 END), 0), 
+			COALESCE(SUM(
+				CASE 
+					WHEN transaction_type = 'payment' AND status IN ('completed', 'refunded') THEN service_fee 
+					WHEN transaction_type IN ('refund', 'reversal') AND status IN ('completed', 'refunded') THEN -service_fee 
+					ELSE 0 
+				END
+			), 0), 
+			COALESCE(SUM(
+				CASE 
+					WHEN transaction_type = 'payment' AND status IN ('completed', 'refunded') THEN net_merchant_payout 
+					WHEN transaction_type IN ('refund', 'reversal') AND status IN ('completed', 'refunded') THEN -net_merchant_payout 
+					ELSE 0 
+				END
+			), 0)
 		FROM transactions 
-		WHERE merchant_id = ? 
-		AND transaction_type = 'payment' 
-		AND status = 'completed'`, merchantID).Scan(&s.TotalRevenue, &s.TotalServiceFee, &s.TotalIncome)
+		WHERE merchant_id = ?`, merchantID).Scan(&s.TotalRevenue, &s.TotalServiceFee, &s.TotalIncome)
 	if err != nil {
 		return nil, fmt.Errorf("get revenue summary (merchant %q): %w", merchantID, err)
 	}
@@ -228,7 +240,7 @@ func (r *Repository) GetTotalRefunds(ctx context.Context, merchantID string) (de
 		FROM transactions
 		WHERE merchant_id = ?
 		AND transaction_type = 'refund'
-		AND status = 'completed'`, merchantID).Scan(&refunds)
+		AND status IN ('completed', 'refunded')`, merchantID).Scan(&refunds)
 	if err != nil {
 		return decimal.Decimal{}, fmt.Errorf("get total refunds (merchant %q): %w", merchantID, err)
 	}
@@ -240,24 +252,28 @@ func (r *Repository) GetRecentTransactions(ctx context.Context, merchantID strin
 	rows, err := r.store.QueryContext(ctx, `
 		SELECT * FROM (
 			SELECT
-				transaction_id, COALESCE(card_number, '') AS card_number,
-				merchant_id, COALESCE(terminal_id, '') AS terminal_id,
-				COALESCE(transaction_type, '') AS transaction_type, COALESCE(amount, 0) AS amount,
-				COALESCE(points_earned, 0) AS points_earned, COALESCE(service_fee, 0) AS service_fee,
-				COALESCE(net_merchant_payout, 0) AS net_merchant_payout, COALESCE(processed_by, '') AS processed_by,
-				COALESCE(status, '') AS status, COALESCE(description, '') AS description, COALESCE(created_at, '') AS created_at
-			FROM transactions
-			WHERE merchant_id = ?
+				t.transaction_id, COALESCE(t.card_number, '') AS card_number,
+				t.merchant_id, COALESCE(t.terminal_id, '') AS terminal_id,
+				COALESCE(t.transaction_type, '') AS transaction_type, COALESCE(t.amount, 0) AS amount,
+				COALESCE(t.points_earned, 0) AS points_earned, COALESCE(t.service_fee, 0) AS service_fee,
+				COALESCE(t.net_merchant_payout, 0) AS net_merchant_payout,
+				COALESCE(NULLIF(u_proc.username, ''), NULLIF(u_proc.name, ''), t.processed_by, '') AS processed_by,
+				COALESCE(t.status, '') AS status, COALESCE(t.description, '') AS description, COALESCE(t.created_at, '') AS created_at
+			FROM transactions t
+			LEFT JOIN users u_proc ON t.processed_by = u_proc.user_id
+			WHERE t.merchant_id = ?
 			UNION ALL
 			SELECT 
 				CONCAT('LOG-', ual.id) AS transaction_id, '' AS card_number,
 				m.merchant_id AS merchant_id, '' AS terminal_id,
 				ual.activity_type AS transaction_type, 0.00 AS amount,
 				0 AS points_earned, 0.00 AS service_fee,
-				0.00 AS net_merchant_payout, ual.user_id AS processed_by,
+				0.00 AS net_merchant_payout,
+				COALESCE(NULLIF(u_proc.username, ''), NULLIF(u_proc.name, ''), ual.user_id, '') AS processed_by,
 				ual.status AS status, COALESCE(ual.description, '') AS description, ual.created_at AS created_at
 			FROM user_activity_logs ual
 			JOIN merchants m ON ual.user_id = m.user_id
+			LEFT JOIN users u_proc ON ual.user_id = u_proc.user_id
 			WHERE m.merchant_id = ?
 		) AS combined_txns
 		ORDER BY created_at DESC
@@ -311,15 +327,36 @@ func (r *Repository) GetIncomeStats(ctx context.Context, merchantID string) (*In
 
 	err := r.store.QueryRowContext(ctx, `
 		SELECT 
-			COALESCE(SUM(CASE WHEN transaction_type = 'payment' AND status = 'completed' THEN amount ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN transaction_type = 'payment' AND status = 'completed' THEN service_fee ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN transaction_type = 'payment' AND status = 'completed' THEN net_merchant_payout ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN transaction_type = 'refund' AND status = 'completed' THEN amount ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN transaction_type = 'payment' AND status = 'completed'
-				AND MONTH(created_at) = MONTH(NOW()) 
-				AND YEAR(created_at) = YEAR(NOW()) 
-				THEN net_merchant_payout ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN transaction_type = 'refund' AND status = 'completed'
+			COALESCE(SUM(CASE WHEN transaction_type = 'payment' AND status IN ('completed', 'refunded') THEN amount ELSE 0 END), 0),
+			COALESCE(SUM(
+				CASE 
+					WHEN transaction_type = 'payment' AND status IN ('completed', 'refunded') THEN service_fee 
+					WHEN transaction_type IN ('refund', 'reversal') AND status IN ('completed', 'refunded') THEN -service_fee 
+					ELSE 0 
+				END
+			), 0),
+			COALESCE(SUM(
+				CASE 
+					WHEN transaction_type = 'payment' AND status IN ('completed', 'refunded') THEN net_merchant_payout 
+					WHEN transaction_type IN ('refund', 'reversal') AND status IN ('completed', 'refunded') THEN -net_merchant_payout 
+					ELSE 0 
+				END
+			), 0),
+			COALESCE(SUM(CASE WHEN transaction_type = 'refund' AND status IN ('completed', 'refunded') THEN amount ELSE 0 END), 0),
+			COALESCE(SUM(
+				CASE 
+					WHEN transaction_type = 'payment' AND status IN ('completed', 'refunded')
+						AND MONTH(created_at) = MONTH(NOW()) 
+						AND YEAR(created_at) = YEAR(NOW()) 
+						THEN net_merchant_payout 
+					WHEN transaction_type IN ('refund', 'reversal') AND status IN ('completed', 'refunded')
+						AND MONTH(created_at) = MONTH(NOW()) 
+						AND YEAR(created_at) = YEAR(NOW()) 
+						THEN -net_merchant_payout 
+					ELSE 0 
+				END
+			), 0),
+			COALESCE(SUM(CASE WHEN transaction_type = 'refund' AND status IN ('completed', 'refunded')
 				AND MONTH(created_at) = MONTH(NOW()) 
 				AND YEAR(created_at) = YEAR(NOW()) 
 				THEN amount ELSE 0 END), 0),
@@ -341,9 +378,9 @@ func (r *Repository) GetIncomeStats(ctx context.Context, merchantID string) (*In
 	return &IncomeStat{
 		GrossRevenue:     totalCollected,
 		PlatformFee:      unicardFee,
-		NetRevenue:       totalEarned.Sub(totalRefunded),
+		NetRevenue:       totalEarned,
 		TotalRefunds:     totalRefunded,
-		MonthlyNetIncome: earnedThisMonth.Sub(refundedThisMonth),
+		MonthlyNetIncome: earnedThisMonth,
 		MonthlyRefunds:   refundedThisMonth,
 		TotalWithdrawn:   totalWithdrawn,
 		// AvailableBalance is a derived field left for the service layer to
@@ -356,14 +393,16 @@ func (r *Repository) GetIncomeStats(ctx context.Context, merchantID string) (*In
 func (r *Repository) GetIncomeHistory(ctx context.Context, merchantID string, limit int) ([]IncomeHistory, error) {
 	rows, err := r.store.QueryContext(ctx, `
 		SELECT 
-			COALESCE(created_at, ''), description,
-			transaction_id, COALESCE(card_number, ''),
-			COALESCE(transaction_type, ''), COALESCE(amount, 0),
-			COALESCE(net_merchant_payout, 0), COALESCE(service_fee, 0),
-			processed_by, terminal_id
-		FROM transactions
-		WHERE merchant_id = ? AND status = 'completed'
-		ORDER BY created_at DESC LIMIT ?`, merchantID, limit)
+			COALESCE(t.created_at, ''), t.description,
+			t.transaction_id, COALESCE(t.card_number, ''),
+			COALESCE(t.transaction_type, ''), COALESCE(t.amount, 0),
+			COALESCE(t.net_merchant_payout, 0), COALESCE(t.service_fee, 0),
+			COALESCE(NULLIF(u_proc.username, ''), NULLIF(u_proc.name, ''), t.processed_by, '') AS processed_by,
+			t.terminal_id
+		FROM transactions t
+		LEFT JOIN users u_proc ON t.processed_by = u_proc.user_id
+		WHERE t.merchant_id = ? AND t.status IN ('completed', 'refunded')
+		ORDER BY t.created_at DESC LIMIT ?`, merchantID, limit)
 	if err != nil {
 		return nil, fmt.Errorf("get income history (merchant %q): %w", merchantID, err)
 	}
@@ -450,10 +489,24 @@ func (r *Repository) UpdateWithdrawalStatus(ctx context.Context, txnID, newStatu
 	if err != nil {
 		return fmt.Errorf("update withdrawal status (txn %q): %w", txnID, err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, _ := res.RowsAffected()
+	if n == 0 {
 		var currentStatus string
-		if qErr := r.store.QueryRowContext(ctx, `SELECT status FROM transactions WHERE transaction_id = ? AND transaction_type = 'withdrawal'`, txnID).Scan(&currentStatus); qErr == nil && currentStatus == newStatus {
-			// Idempotent webhook delivery: status already matches
+		qerr := r.store.QueryRowContext(ctx, `
+			SELECT status FROM transactions 
+			WHERE transaction_id = ? AND transaction_type = 'withdrawal'`, txnID).Scan(&currentStatus)
+		if qerr != nil {
+			if errors.Is(qerr, sql.ErrNoRows) {
+				return ErrWithdrawalNotFound
+			}
+			return fmt.Errorf("check withdrawal status (txn %q): %w", txnID, qerr)
+		}
+		if currentStatus == newStatus {
+			log.Printf("UpdateWithdrawalStatus: txn %s already in status %q (idempotent)", txnID, newStatus)
+			return nil
+		}
+		if currentStatus == "completed" || currentStatus == "failed" {
+			log.Printf("UpdateWithdrawalStatus: txn %s already reached terminal status %q (idempotent)", txnID, currentStatus)
 			return nil
 		}
 		return fmt.Errorf("update withdrawal status (txn %q): %w", txnID, sql.ErrNoRows)
@@ -462,11 +515,11 @@ func (r *Repository) UpdateWithdrawalStatus(ctx context.Context, txnID, newStatu
 }
 
 // InsertTerminalRequest logs a new request from the merchant for a payment terminal.
-func (r *Repository) InsertTerminalRequest(ctx context.Context, requestID, merchantID, terminalSN, notes string) error {
+func (r *Repository) InsertTerminalRequest(ctx context.Context, requestID, merchantID, notes string) error {
 	_, err := r.store.ExecContext(ctx, `
-		INSERT INTO terminal_requests (request_id, merchant_id, terminal_sn, status, requested_at, notes) 
-		VALUES (?, ?, ?, 'pending', CURRENT_TIMESTAMP, ?)`,
-		requestID, merchantID, terminalSN, notes)
+		INSERT INTO terminal_requests (request_id, merchant_id, status, requested_at, notes) 
+		VALUES (?, ?, 'pending', CURRENT_TIMESTAMP, ?)`,
+		requestID, merchantID, notes)
 	if err != nil {
 		return fmt.Errorf("insert terminal request (merchant %q): %w", merchantID, err)
 	}
@@ -485,24 +538,28 @@ type TransactionFilter struct {
 func (r *Repository) GetTransactions(ctx context.Context, merchantID string, f TransactionFilter) ([]MerchantTransaction, error) {
 	query := `SELECT * FROM (
 		SELECT 
-			transaction_id, COALESCE(card_number, '') AS card_number,
-			merchant_id, COALESCE(terminal_id, '') AS terminal_id,
-			COALESCE(transaction_type, '') AS transaction_type, COALESCE(amount, 0) AS amount,
-			COALESCE(points_earned, 0) AS points_earned, COALESCE(service_fee, 0) AS service_fee,
-			COALESCE(net_merchant_payout, 0) AS net_merchant_payout, COALESCE(processed_by, '') AS processed_by,
-			COALESCE(status, '') AS status, COALESCE(description, '') AS description, COALESCE(created_at, '') AS created_at
-		FROM transactions 
-		WHERE merchant_id = ?
+			t.transaction_id, COALESCE(t.card_number, '') AS card_number,
+			t.merchant_id, COALESCE(t.terminal_id, '') AS terminal_id,
+			COALESCE(t.transaction_type, '') AS transaction_type, COALESCE(t.amount, 0) AS amount,
+			COALESCE(t.points_earned, 0) AS points_earned, COALESCE(t.service_fee, 0) AS service_fee,
+			COALESCE(t.net_merchant_payout, 0) AS net_merchant_payout,
+			COALESCE(NULLIF(u_proc.username, ''), NULLIF(u_proc.name, ''), t.processed_by, '') AS processed_by,
+			COALESCE(t.status, '') AS status, COALESCE(t.description, '') AS description, COALESCE(t.created_at, '') AS created_at
+		FROM transactions t
+		LEFT JOIN users u_proc ON t.processed_by = u_proc.user_id
+		WHERE t.merchant_id = ?
 		UNION ALL
 		SELECT 
 			CONCAT('LOG-', ual.id) AS transaction_id, '' AS card_number,
 			m.merchant_id AS merchant_id, '' AS terminal_id,
 			ual.activity_type AS transaction_type, 0.00 AS amount,
 			0 AS points_earned, 0.00 AS service_fee,
-			0.00 AS net_merchant_payout, ual.user_id AS processed_by,
+			0.00 AS net_merchant_payout,
+			COALESCE(NULLIF(u_proc.username, ''), NULLIF(u_proc.name, ''), ual.user_id, '') AS processed_by,
 			ual.status AS status, COALESCE(ual.description, '') AS description, ual.created_at AS created_at
 		FROM user_activity_logs ual
 		JOIN merchants m ON ual.user_id = m.user_id
+		LEFT JOIN users u_proc ON ual.user_id = u_proc.user_id
 		WHERE m.merchant_id = ?
 	) AS combined_txns WHERE 1=1`
 
